@@ -118,6 +118,101 @@ def compute_plan_objective(plan, c):
     """Вычисление значения целевой функции для плана"""
     return sum(c[i] * plan[i] for i in range(len(plan)))
 
+def _dot(a, b):
+    return sum(x*y for x, y in zip(a, b))
+
+def normalize_constraints_to_leq(A, b, signs):
+    """Приводит ограничения к виду A x <= b.
+    Поддерживает только '<=' и '>=' (знак '>=' домножается на -1).
+    Равенства '=' для данного алгоритма не поддерживаются (т.к. меняют вид двойственной задачи).
+    """
+    A2, b2 = [], []
+    for row, rhs, sgn in zip(A, b, signs):
+        if sgn == "<=":
+            A2.append(row[:])
+            b2.append(rhs)
+        elif sgn == ">=":
+            A2.append([-v for v in row])
+            b2.append(-rhs)
+        else:
+            raise ValueError("Алгоритм проверки плана на оптимальность поддерживает только ограничения вида <= или >= (равенства '=' не поддерживаются).")
+    return A2, b2
+
+def gauss_solve_unique(M, d, n_vars, eps=1e-10):
+    """Решает систему линейных уравнений M y = d методом Гаусса (RREF) и определяет тип решения.
+    Возвращает:
+      ('none', None, rank)      - решений нет
+      ('infinite', None, rank)  - решений бесконечно много (rank < n_vars)
+      ('unique', y, rank)       - единственное решение
+    """
+    if not M:
+        # 0 уравнений
+        if n_vars == 0:
+            return "unique", [], 0
+        return "infinite", None, 0
+
+    # строим расширенную матрицу
+    A = [row[:] + [rhs] for row, rhs in zip(M, d)]
+    m = len(A)
+    n = n_vars
+
+    pivot_row = 0
+    pivot_cols = []
+
+    for col in range(n):
+        # ищем опорную строку
+        sel = None
+        for r in range(pivot_row, m):
+            if abs(A[r][col]) > eps:
+                sel = r
+                break
+        if sel is None:
+            continue
+
+        A[pivot_row], A[sel] = A[sel], A[pivot_row]
+
+        # нормируем опорный элемент
+        pv = A[pivot_row][col]
+        for j in range(col, n+1):
+            A[pivot_row][j] /= pv
+
+        # зануляем столбец во всех остальных строках
+        for r in range(m):
+            if r == pivot_row:
+                continue
+            factor = A[r][col]
+            if abs(factor) <= eps:
+                continue
+            for j in range(col, n+1):
+                A[r][j] -= factor * A[pivot_row][j]
+
+        pivot_cols.append(col)
+        pivot_row += 1
+        if pivot_row == m:
+            break
+
+    rank = len(pivot_cols)
+
+    # проверка на несовместность: 0...0 | nonzero
+    for r in range(m):
+        all_zero = True
+        for c in range(n):
+            if abs(A[r][c]) > eps:
+                all_zero = False
+                break
+        if all_zero and abs(A[r][n]) > eps:
+            return "none", None, rank
+
+    if rank < n:
+        return "infinite", None, rank
+
+    # единственное решение (матрица приведена к RREF)
+    y = [0.0] * n
+    for r, c in enumerate(pivot_cols):
+        y[c] = A[r][n]
+    return "unique", y, rank
+
+
 # === Классы для транспортной задачи ===
 class TransportData:
     def __init__(self, a: List[int], b: List[int], c: List[List[int]]):
@@ -1798,7 +1893,8 @@ class SimplexSolver:
             y.append(y_val)
         
         return y
-    
+
+
     def solve_dual_from_complementary_slackness(self):
         """
         Вычисление двойственных переменных через условия дополняющей нежесткости.
@@ -1903,7 +1999,22 @@ class SimplexSolver:
         
         self._dual_solution = y
         return y
-    
+
+    def get_optimal_x_vector(self):
+        """
+        Формирует вектор оптимального плана x*:
+        - небазисные переменные = 0
+        - базисные переменные = значения из столбца b
+        """
+        x = [0.0] * self.num_original_vars
+
+        for row_idx, var_idx in enumerate(self.basis):
+            # учитываем только исходные переменные (x1, x2, ...)
+            if var_idx < self.num_original_vars:
+                x[var_idx] = self.table[row_idx][-1]
+
+        return x
+
     def print_solution(self):
         """Вывод оптимального решения с промежуточными шагами"""
         print("\n" + "="*80)
@@ -1940,9 +2051,12 @@ class SimplexSolver:
         for i in range(self.num_variables):
             val = self.solution[i] if i < len(self.solution) else 0.0
             print(f"  x{i+1} = {fmt(val)}")
-        
+
+
+
         print(f"\nЗначение целевой функции: {fmt(objective_value)}")
         print("(минимум)" if self.was_minimization else "(максимум)")
+
         
         # Выводим значения slack переменных
         if self.num_slack > 0:
@@ -2159,7 +2273,7 @@ class SimplexGUI:
         method_frame.pack(fill=tk.X, pady=(0, 10))
         
         self.method_var = tk.StringVar(value="simplex")
-        
+
         ttk.Radiobutton(method_frame, text="Симплекс-метод", 
                        variable=self.method_var, value="simplex").pack(anchor=tk.W, padx=10, pady=2)
         ttk.Radiobutton(method_frame, text="Двойственный симплекс", 
@@ -2192,7 +2306,8 @@ class SimplexGUI:
                   command=self.copy_simplex_output).pack(side=tk.LEFT, padx=2)
         ttk.Button(output_buttons_frame, text="Сохранить", 
                   command=lambda: self.save_output(self.simplex_output)).pack(side=tk.LEFT, padx=2)
-    
+
+
     def setup_transport_tab(self, parent):
         """Настройка вкладки с транспортной задачей"""
         transport_main = ttk.Frame(parent)
@@ -2277,215 +2392,246 @@ class SimplexGUI:
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось создать транспортную задачу:\n{str(e)}")
             self.status_bar.config(text="Ошибка создания транспортной задачи")
-    
+
     def check_plan_optimality(self):
-        """Проверка плана на оптимальность"""
+        """Проверка плана на оптимальность по алгоритму из дополняющей нежёсткости (через решение системы для y)."""
         objective = self.objective_var.get().strip()
         constraints_text = self.constraints_text.get('1.0', tk.END).strip()
         plan_text = self.plan_var.get().strip()
-        
+
         if not objective:
             messagebox.showerror("Ошибка", "Введите целевую функцию!")
             return
-        
         if not constraints_text:
             messagebox.showerror("Ошибка", "Введите ограничения!")
             return
-        
         if not plan_text:
             messagebox.showerror("Ошибка", "Введите план для проверки!")
             return
-        
+
         self.status_bar.config(text="Проверка плана на оптимальность...")
         self.clear_output(self.simplex_output)
-        
+
         old_stdout = sys.stdout
         sys.stdout = StringIO()
-        
+
         try:
-            # Парсим ограничения
+            # 0) подготовка данных
             constraints = [line.strip() for line in constraints_text.split('\n') if line.strip()]
-            
-            # Определяем количество переменных
+
+            # алгоритм применяется к задаче MAX с ограничениями вида <= (или >=, которые можно привести к <=)
+            if objective.lower().startswith("min"):
+                raise ValueError(
+                    "Данный алгоритм реализован для задач максимизации (max). Для min требуется другая форма двойственной задачи.")
+
             coeffs_obj, max_idx = parse_expression(objective)
             num_vars = max_idx
-            
-            # Парсим план
+            if num_vars <= 0:
+                raise ValueError("Не удалось определить количество переменных из целевой функции.")
+
             plan = parse_plan(plan_text, num_vars)
-            
-            # Парсим ограничения для получения A, b, signs
+
+            # парсим ограничения: A, b, signs + коэффициенты цели c
             A, b, signs, c = self.parse_constraints(constraints, num_vars)
-            
-            # Определяем тип задачи (максимизация/минимизация)
-            is_max = "min" not in objective.lower()
-            
+
             print("=" * 80)
-            print(" " * 25 + "ПРОВЕРКА ПЛАНА НА ОПТИМАЛЬНОСТЬ")
-            print("=" * 80)
-            
-            print(f"\n📋 ИСХОДНЫЕ ДАННЫЕ:")
-            print(f"   Целевая функция: {objective}")
-            print(f"   План для проверки: ({', '.join(fmt(x) for x in plan)})")
-            print(f"   Количество ограничений: {len(constraints)}")
-            
-            # ========== 1. ПРОВЕРКА ДОПУСТИМОСТИ ==========
-            print(f"\n{'='*80}")
-            print("1. ПРОВЕРКА ДОПУСТИМОСТИ (выполнения ограничений):")
+            print("ПРОВЕРКА ПЛАНА НА ОПТИМАЛЬНОСТЬ")
             print("-" * 80)
-            
-            is_feasible, violations = check_plan_feasibility(plan, A, b, signs)
-            
-            if is_feasible:
-                print("✓ План допустим (удовлетворяет всем ограничениям)")
-            else:
-                print("✗ План НЕДОПУСТИМ:")
-                for violation in violations:
-                    print(f"   - {violation}")
-                print(f"\nВывод: план не является оптимальным решением, так как нарушает ограничения задачи.")
+            print(f"Целевая функция: {objective}")
+            print("Проверяемый план x:", ", ".join(f"x{i + 1}={fmt(v)}" for i, v in enumerate(plan)))
+
+            # 0.1) базовая проверка x >= 0
+            if any(v < -EPS for v in plan):
+                print("\n0) ПРОВЕРКА ДОПУСТИМОСТИ ПЛАНА:")
+                print("План недопустим: есть отрицательные координаты x (а требуется x >= 0).")
                 output = sys.stdout.getvalue()
                 sys.stdout = old_stdout
                 self.simplex_output.insert('1.0', output)
-                self.status_bar.config(text="План недопустим")
+                self.simplex_output.see('1.0')
+                self.status_bar.config(text="Проверка плана завершена")
                 return
-            
-            # ========== 2. РЕШЕНИЕ ЗАДАЧИ СИМПЛЕКС-МЕТОДОМ ==========
-            print(f"\n{'='*80}")
-            print("2. РЕШЕНИЕ ЗАДАЧИ СИМПЛЕКС-МЕТОДОМ:")
-            print("-" * 80)
-            
-            solver = SimplexSolver()
-            solver.convert_to_canonical(constraints, objective)
-            solver.run()
-            
-            # Получаем оптимальное решение
-            optimal_solution = []
-            for i in range(num_vars):
-                if i < len(solver.solution):
-                    optimal_solution.append(solver.solution[i])
+
+            # 0.2) приводим ограничения к виду Ax <= b (поддерживаем только <= и >=)
+            A_leq, b_leq = normalize_constraints_to_leq(A, b, signs)
+            m = len(b_leq)
+
+            # 0.3) проверка допустимости: Ax <= b
+            print("\n0) ПРОВЕРКА ДОПУСТИМОСТИ ПЛАНА (Ax <= b):")
+            feasible = True
+            for i in range(m):
+                lhs = _dot(A_leq[i], plan)
+                if lhs <= b_leq[i] + EPS:
+                    print(f"  Ограничение {i + 1}: {fmt(lhs)} <= {fmt(b_leq[i])}  (выполнено)")
                 else:
-                    optimal_solution.append(0.0)
-            
-            # Вычисляем оптимальное значение целевой функции
-            optimal_obj_value = 0.0
-            for i in range(num_vars):
-                if i < len(solver.obj):
-                    coeff = solver.obj[i] if i < len(solver.obj) else 0.0
-                    if solver.was_minimization:
-                        coeff = -coeff
-                    optimal_obj_value += coeff * optimal_solution[i]
-            
-            # Значение целевой функции для проверяемого плана
-            plan_obj_value = compute_plan_objective(plan, c)
-            
-            print(f"   Оптимальное решение, найденное симплекс-методом:")
-            for i, val in enumerate(optimal_solution, 1):
-                print(f"     x{i} = {fmt(val)}")
-            print(f"   Оптимальное значение целевой функции: {fmt(optimal_obj_value)}")
-            print(f"   Значение целевой функции для проверяемого плана: {fmt(plan_obj_value)}")
-            
-            # ========== 3. ПРОВЕРКА ОПТИМАЛЬНОСТИ ==========
-            print(f"\n{'='*80}")
-            print("3. ПРОВЕРКА ОПТИМАЛЬНОСТИ:")
-            print("-" * 80)
-            
-            if abs(plan_obj_value - optimal_obj_value) < EPS:
-                print("✓ План дает оптимальное значение целевой функции!")
-                is_optimal_value = True
+                    feasible = False
+                    print(f"  Ограничение {i + 1}: {fmt(lhs)} <= {fmt(b_leq[i])}  (НАРУШЕНО)")
+            if not feasible:
+                print("\nВывод: план не оптимален, потому что он недопустим (нарушает ограничения).")
+                output = sys.stdout.getvalue()
+                sys.stdout = old_stdout
+                self.simplex_output.insert('1.0', output)
+                self.simplex_output.see('1.0')
+                self.status_bar.config(text="Проверка плана завершена")
+                return
+
+            # 1) множество J: номера переменных, где x_j > 0
+            J = [j for j, xj in enumerate(plan) if xj > EPS]
+            print("\n1) Строим множество J (индексы переменных, где x_j > 0):")
+            if J:
+                print("  J =", "{" + ", ".join(str(j + 1) for j in J) + "}")
             else:
-                print(f"✗ План НЕ дает оптимального значения:")
-                print(f"   f(план) = {fmt(plan_obj_value)}")
-                print(f"   f(опт) = {fmt(optimal_obj_value)}")
-                print(f"   Разница: {fmt(abs(plan_obj_value - optimal_obj_value))}")
-                is_optimal_value = False
-            
-            # ========== 4. ПРОВЕРКА ДВОЙСТВЕННОЙ ЗАДАЧИ ==========
-            print(f"\n{'='*80}")
-            print("4. ПРОВЕРКА ДВОЙСТВЕННОЙ ЗАДАЧИ:")
-            print("-" * 80)
-            
-            try:
-                dual_solution = solver.solve_dual_from_complementary_slackness()
-                if dual_solution:
-                    print("   Двойственное решение найдено:")
-                    for i, y_val in enumerate(dual_solution, 1):
-                        print(f"     y{i+1} = {fmt(y_val)}")
-                    
-                    # Проверка условий дополняющей нежесткости
-                    print(f"\n   Проверка условий дополняющей нежесткости:")
-                    all_conditions_satisfied = True
-                    
-                    for j in range(num_vars):
-                        if plan[j] > EPS:  # если x_j > 0
-                            # Вычисляем левую часть двойственного ограничения
-                            dual_constraint_value = sum(A[i][j] * dual_solution[i] for i in range(len(A)))
-                            
-                            if abs(dual_constraint_value - c[j]) < EPS:
-                                print(f"     ✓ Для x{j+1} = {fmt(plan[j])} > 0:")
-                                print(f"         ∑a_i{j+1}·y_i = {fmt(dual_constraint_value)} = c_{j+1} = {fmt(c[j])}")
-                            else:
-                                print(f"     ✗ Для x{j+1} = {fmt(plan[j])} > 0:")
-                                print(f"         ∑a_i{j+1}·y_i = {fmt(dual_constraint_value)} ≠ c_{j+1} = {fmt(c[j])}")
-                                all_conditions_satisfied = False
-                    
-                    # Вычисляем значение двойственной функции
-                    dual_obj_value = sum(b[i] * dual_solution[i] for i in range(len(b)))
-                    print(f"\n   Значение двойственной функции: {fmt(dual_obj_value)}")
-                    
-                    # Проверка теоремы двойственности
-                    if abs(optimal_obj_value - dual_obj_value) < EPS:
-                        print(f"   ✓ Теорема двойственности выполняется: f* = g* = {fmt(optimal_obj_value)}")
+                print("  J = {} (все координаты плана равны 0)")
+
+            # 2) множество I: позиции ограничений, где (Ax)_i < b_i
+            I = []
+            print("\n2) Строим множество I (индексы ограничений, где (Ax)_i < b_i):")
+            for i in range(m):
+                lhs = _dot(A_leq[i], plan)
+                if lhs < b_leq[i] - EPS:
+                    I.append(i)
+                    print(f"  Ограничение {i + 1}: {fmt(lhs)} < {fmt(b_leq[i])}  -> i входит в I")
+                else:
+                    print(f"  Ограничение {i + 1}: {fmt(lhs)} = {fmt(b_leq[i])} -> i НЕ входит в I")
+            if I:
+                print("  I =", "{" + ", ".join(str(i + 1) for i in I) + "}")
+            else:
+                print("  I = {} (нет строгих запасов, все ограничения активны)")
+
+            # 3) система для y:
+            #    для max:  min b^T y,  A^T y >= c,  y >= 0
+            #    условия:
+            #      - для j из J: (A^T y)_j = c_j
+            #      - для i из I: y_i = 0
+            print("\n3) Строим систему уравнений для y:")
+            print("   Уравнения вида (A^T y)_j = c_j для j из J и y_i = 0 для i из I.")
+            print("   Система:")
+
+            def _eq_to_str(coeffs, rhs):
+                parts = []
+                for idx, a in enumerate(coeffs, start=1):
+                    if abs(a) <= EPS:
+                        continue
+                    sign = "+" if a > 0 else "-"
+                    val = abs(a)
+                    if not parts:
+                        # первый член без ведущего '+'
+                        if a < 0:
+                            parts.append(f"-{fmt(val)}*y{idx}")
+                        else:
+                            parts.append(f"{fmt(val)}*y{idx}")
                     else:
-                        print(f"   ✗ Теорема двойственности НЕ выполняется:")
-                        print(f"      f* = {fmt(optimal_obj_value)} ≠ g* = {fmt(dual_obj_value)}")
+                        parts.append(f" {sign} {fmt(val)}*y{idx}")
+                left = "".join(parts) if parts else "0"
+                return f"    {left} = {fmt(rhs)}"
+
+            # печать уравнений для j из J
+            for j in J:
+                coeffs = [A_leq[i][j] for i in range(m)]  # коэффициенты при y1..ym
+                print(_eq_to_str(coeffs, c[j]))
+
+            # печать уравнений yi = 0 для i из I
+            for i in I:
+                coeffs = [0.0] * m
+                coeffs[i] = 1.0
+                print(_eq_to_str(coeffs, 0.0))
+
+            M = []
+            d = []
+
+            for j in J:
+                eq = [A_leq[i][j] for i in range(m)]
+                M.append(eq)
+                d.append(c[j])
+
+            for i in I:
+                eq = [0.0] * m
+                eq[i] = 1.0
+                M.append(eq)
+                d.append(0.0)
+
+            # 4) решаем систему: нет/бесконечно -> не оптимален (как в алгоритме)
+            print("\n4) Решаем систему:")
+            status, y, rank = gauss_solve_unique(M, d, n_vars=m, eps=EPS)
+
+            if status == "none":
+                print("   Система НЕ имеет решений -> план НЕ оптимален.")
+                output = sys.stdout.getvalue()
+                sys.stdout = old_stdout
+                self.simplex_output.insert('1.0', output)
+                self.simplex_output.see('1.0')
+                self.status_bar.config(text="Проверка плана завершена")
+                return
+
+            if status == "infinite":
+                print(
+                    f"   Система имеет бесконечно много решений (rank={rank} < {m}) -> по алгоритму считаем, что план НЕ оптимален.")
+                output = sys.stdout.getvalue()
+                sys.stdout = old_stdout
+                self.simplex_output.insert('1.0', output)
+                self.simplex_output.see('1.0')
+                self.status_bar.config(text="Проверка плана завершена")
+                return
+
+            print("   Система имеет единственное решение.")
+            for i, val in enumerate(y, 1):
+                print(f"     y{i} = {fmt(val)}")
+
+            # 5) проверяем y во всех ограничениях двойственной задачи: A^T y >= c и y >= 0
+            print("\n5) Проверяем двойственные ограничения и неотрицательность y:")
+            dual_ok = True
+
+            for i, yi in enumerate(y):
+                if yi < -EPS:
+                    dual_ok = False
+                    print(f"  y{i + 1} = {fmt(yi)} < 0  (НАРУШЕНО)")
                 else:
-                    print("   Не удалось найти двойственное решение")
-                    all_conditions_satisfied = False
-                    
-            except Exception as e:
-                print(f"   Ошибка при вычислении двойственного решения: {e}")
-                all_conditions_satisfied = False
-            
-            # ========== 5. ИТОГОВЫЙ ВЫВОД ==========
-            print(f"\n{'='*80}")
-            print("5. ИТОГОВЫЙ ВЫВОД:")
-            print("-" * 80)
-            
-            if is_feasible and is_optimal_value and all_conditions_satisfied:
-                print("✅ План ЯВЛЯЕТСЯ ОПТИМАЛЬНЫМ РЕШЕНИЕМ!")
-                print(f"   Оптимальное значение целевой функции: {fmt(plan_obj_value)}")
+                    print(f"  y{i + 1} = {fmt(yi)} >= 0  (выполнено)")
+
+            for j in range(num_vars):
+                lhs = sum(A_leq[i][j] * y[i] for i in range(m)) if m else 0.0
+                if lhs + EPS >= c[j]:
+                    print(f"  Двойственное ограничение для x{j + 1}: {fmt(lhs)} >= {fmt(c[j])}  (выполнено)")
+                else:
+                    dual_ok = False
+                    print(f"  Двойственное ограничение для x{j + 1}: {fmt(lhs)} >= {fmt(c[j])}  (НАРУШЕНО)")
+
+            fx = sum(c[j] * plan[j] for j in range(num_vars))
+            gy = sum(b_leq[i] * y[i] for i in range(m)) if m else 0.0
+
+
+            print("\nИТОГ:")
+            if dual_ok:
+                print("  Двойственные ограничения выполняются.")
+                print("  Значит найденный y является допустимым планом двойственной задачи.")
+                print("  По алгоритму: исходный план x является оптимальным для прямой задачи.")
             else:
-                print("❌ План НЕ ЯВЛЯЕТСЯ ОПТИМАЛЬНЫМ РЕШЕНИЕМ.")
-                if not is_feasible:
-                    print("   - План недопустим (нарушает ограничения)")
-                if not is_optimal_value:
-                    print("   - План не дает оптимального значения целевой функции")
-                if not all_conditions_satisfied:
-                    print("   - Нарушены условия оптимальности (двойственные условия или теорема двойственности)")
-            
-            print("\n" + "="*80)
-            print("✅ ПРОВЕРКА ЗАВЕРШЕНА")
-            
+                print("  Двойственные ограничения НЕ выполняются.")
+                print("  Значит исходный план x НЕ является оптимальным.")
+
+            print("=" * 80)
+
             output = sys.stdout.getvalue()
-            
+
         except ValueError as e:
             output = sys.stdout.getvalue() + "\n" + "=" * 80 + "\n"
-            output += f"❌ ОШИБКА ПАРСИНГА: {str(e)}\n"
+            output += f"ОШИБКА: {str(e)}\n"
             output += "=" * 80 + "\n"
+
         except Exception as e:
             output = sys.stdout.getvalue() + "\n" + "=" * 80 + "\n"
-            output += f"❌ ОШИБКА ВЫПОЛНЕНИЯ: {str(e)}\n"
+            output += f"ОШИБКА ВЫПОЛНЕНИЯ: {str(e)}\n"
             output += "=" * 80 + "\n"
             import traceback
-            output += "🔍 ДЕТАЛИ ОШИБКИ:\n"
+            output += "ДЕТАЛИ ОШИБКИ:\n"
             output += traceback.format_exc()
-        
+
         finally:
             sys.stdout = old_stdout
-        
+
         self.simplex_output.insert('1.0', output)
         self.simplex_output.see('1.0')
         self.status_bar.config(text="Проверка плана завершена")
-    
+
     def parse_constraints(self, constraints, num_vars):
         """Парсинг ограничений для получения матрицы A, вектора b и знаков"""
         A = []
